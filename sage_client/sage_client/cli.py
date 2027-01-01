@@ -9,27 +9,15 @@ CLI entry points:
   sage mine "path"              — mine a file/folder into the library
   sage serve                    — run the JARVIS web UI locally
 
-Config: reads D:/sage_identity/.env (or SAGE_* env vars).
+Config: reads $SAGE_IDENTITY_DIR/.env (or SAGE_* env vars).
 """
-import os
 import sys
 import json
-import base64
 import argparse
-
-# Ensure D:/sage_identity/.env is loaded when available
-_ENV_PATH = os.path.join(os.environ.get("SAGE_IDENTITY_DIR", r"D:\sage_identity"), ".env")
-if os.path.exists(_ENV_PATH):
-    with open(_ENV_PATH) as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip())
 
 from sage_client.real_agent import SageAgent
 from sage_client.transport import Transport
-from sage_client.config import load_config
+from sage_client.config import Config, load_config, load_local_env
 
 
 def _fmt(d: dict) -> str:
@@ -37,8 +25,9 @@ def _fmt(d: dict) -> str:
 
 
 def cmd_ask(args):
-    agent = SageAgent()
+    agent = SageAgent(with_context=args.with_context)
     try:
+        print(f"Model endpoint: {agent.endpoint}; private context: {'enabled' if args.with_context else 'off'}", file=sys.stderr)
         ans = agent.ask(args.question, max_steps=args.steps)
         print(ans)
     finally:
@@ -100,29 +89,30 @@ def cmd_status(args):
 def cmd_mine(args):
     from sage_client.miner import mine_path
     count = mine_path(args.path, dry_run=args.dry)
-    print(f"Mined {count} files")
+    print(f"{'Previewed' if args.dry else 'Queued'} {count} files")
 
 
 def cmd_serve(args):
+    # The public repository contains the server's JARVIS page but no bundled
+    # client-side static directory. Open the configured deployment without
+    # putting API credentials in browser URLs or logs.
     import webbrowser
-    import threading
-    from http.server import SimpleHTTPRequestHandler, HTTPServer
-    os.chdir(os.path.join(os.path.dirname(__file__), "static"))
-    port = args.port
-    key = open(r"C:\Users\deyis\.hermes\cache\sage_api_key.txt").read().strip()
-    url = f"http://localhost:{port}/index.html?api={args.api}&key={key}"
-    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    print(f"Serving JARVIS UI at {url}")
-    HTTPServer(("127.0.0.1", port), SimpleHTTPRequestHandler).serve_forever()
+    from sage_client.config import validate_endpoint
+    endpoint = validate_endpoint(args.api or Config().base_url, "SAGE_BASE_URL")
+    print(f"Opening Sage deployment at {endpoint}/ (no API key in the URL)")
+    webbrowser.open(endpoint + "/")
 
 
 def main():
+    load_local_env()
     ap = argparse.ArgumentParser(prog="sage", description="Sage — personal AI agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("ask", help="Ask Sage a question (LLM-backed)")
     p.add_argument("question")
-    p.add_argument("--steps", type=int, default=8)
+    p.add_argument("--steps", type=int, choices=range(1, 21), default=8)
+    p.add_argument("--with-context", action="store_true",
+                   help="Allow the configured LLM to receive relevant private library/memory context")
     p.set_defaults(fn=cmd_ask)
 
     p = sub.add_parser("desk", help="Show desk pages")
@@ -146,14 +136,19 @@ def main():
     p.add_argument("--dry", action="store_true")
     p.set_defaults(fn=cmd_mine)
 
-    p = sub.add_parser("serve", help="Serve the JARVIS UI locally")
-    p.add_argument("--port", type=int, default=8300)
-    p.add_argument("--api", default="http://161.97.97.88")
+    p = sub.add_parser("serve", help="Open the configured JARVIS deployment in your browser")
+    p.add_argument("--api", help="URL of an existing Sage deployment (default: SAGE_BASE_URL)")
     p.set_defaults(fn=cmd_serve)
 
     args = ap.parse_args()
-    args.fn(args)
+    try:
+        result = args.fn(args)
+    except (ValueError, RuntimeError, OSError) as error:
+        ap.exit(2, f"Sage: {error}\n")
+    except Exception:
+        ap.exit(1, "Sage: request failed; check configuration and server status.\n")
+    return result or 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

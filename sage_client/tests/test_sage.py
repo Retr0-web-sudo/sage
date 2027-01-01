@@ -1,10 +1,4 @@
 """Tests for sage-client, using mocked transport."""
-import os
-os.environ["SAGE_API_KEY"] = "test-key"
-os.environ["SAGE_BASE_URL"] = "http://test-sage"
-os.environ["SAGE_IDENTITY_DIR"] = "/tmp/sage_test_identity"
-import shutil
-shutil.rmtree("/tmp/sage_test_identity", ignore_errors=True)
 from unittest.mock import patch, MagicMock
 import pytest
 from sage_client.config import load_config
@@ -15,10 +9,19 @@ from sage_client.identity import load_or_init_soul
 from sage_client.agent import Sage
 
 
+@pytest.fixture(autouse=True)
+def isolated_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("SAGE_API_KEY", "test-key")
+    monkeypatch.setenv("SAGE_BASE_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("SAGE_IDENTITY_DIR", str(tmp_path / "identity"))
+    monkeypatch.setenv("SAGE_BANK_ID", "ceaser-core")
+    monkeypatch.setenv("SAGE_TRUST_LEVEL", "trusted")
+
+
 def test_config_load():
     c = load_config()
     assert c.api_key == "test-key"
-    assert c.base_url == "http://test-sage"
+    assert c.base_url == "http://127.0.0.1:8765"
     assert c.bank_id == "ceaser-core"
 
 
@@ -58,10 +61,10 @@ def test_library_shelves():
 
 
 def test_soul_init():
-    soul = load_or_init_soul(__import__("pathlib").Path("/tmp/sage_test_identity"))
+    soul = load_or_init_soul(load_config().identity_dir)
     assert "Sage" in soul
     assert "Ceaser" in soul
-    soul2 = load_or_init_soul(__import__("pathlib").Path("/tmp/sage_test_identity"))
+    soul2 = load_or_init_soul(load_config().identity_dir)
     assert soul == soul2
 
 

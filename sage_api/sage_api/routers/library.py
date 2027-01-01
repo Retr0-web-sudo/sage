@@ -11,30 +11,37 @@ router = APIRouter(prefix="/v1/library", tags=["library"], dependencies=[Depends
 LIB = Path(settings.library_path)
 
 # Map a path string like "shelves/Work/X.md" -> absolute path under LIB
-def resolve(path: str) -> Path:
-    # Strip leading /, reject path traversal
-    p = (LIB / path).resolve()
-    if LIB.resolve() not in p.parents and p != LIB.resolve():
-        raise HTTPException(status_code=400, detail="path escapes library root")
-    return p
-
 def safe_filename(path: str) -> str:
-    # Allow alphanumerics, hyphens, underscores, dots, slashes
-    if not re.match(r"^[a-zA-Z0-9._/-]+$", path):
-        raise HTTPException(status_code=400, detail=f"invalid path: {path!r}")
-    if ".." in path.split("/"):
-        raise HTTPException(status_code=400, detail="path traversal not allowed")
+    """Path must name a Markdown library page, including human-readable names."""
+    if not path or len(path) > 1000 or "\\" in path or not path.endswith(".md"):
+        raise HTTPException(status_code=400, detail="invalid library page path")
+    parts = path.split("/")
+    if any(not p or p.startswith(".") or any(ord(c) < 32 or c in "%?#:" for c in p) for p in parts):
+        raise HTTPException(status_code=400, detail="invalid path segment")
+    if not (path == "catalog.md" or (len(parts) >= 2 and parts[0] == "desk") or
+            (len(parts) >= 3 and parts[0] == "shelves")):
+        raise HTTPException(status_code=400, detail="expected a desk or shelf Markdown page")
     return path
+
+
+def resolve(path: str) -> Path:
+    safe_filename(path)
+    root = LIB.resolve()
+    expected = root.joinpath(*path.split("/"))
+    resolved = expected.resolve()
+    if root not in resolved.parents or expected != resolved:
+        raise HTTPException(status_code=400, detail="library path escapes root or follows a symlink")
+    return resolved
 
 def git_commit(path: str, message: str) -> Optional[str]:
     """Auto-commit a write to the library. Returns commit hash or None on failure."""
     try:
         subprocess.run(
-            ["git", "-C", str(LIB), "add", path],
+            ["git", "-C", str(LIB), "add", "--", path],
             check=True, capture_output=True, timeout=10,
         )
         result = subprocess.run(
-            ["git", "-C", str(LIB), "commit", "-m", message],
+            ["git", "-C", str(LIB), "commit", "--only", "-m", message, "--", path],
             capture_output=True, timeout=10,
         )
         if result.returncode != 0:

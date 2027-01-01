@@ -182,7 +182,10 @@
   </div>
   <div class="panel" id="conversation-panel">
     <div class="panel-header">Sage</div>
+    <div class="input-row" style="align-items:center"><label for="sage-key">API key</label><input id="sage-key" type="password" autocomplete="off" placeholder="Session only"><button id="connect" type="button">Connect</button></div>
+    <div style="padding:8px 12px;font-size:11px;color:var(--text-dim)">Questions go to the configured model. Private context is included only when selected, and conversation tools are read-only.</div>
     <div class="messages" id="messages"></div>
+    <label style="padding:8px 12px;font-size:11px;color:var(--text-dim)"><input id="with-context" type="checkbox"> Include private library/memory context for this question</label>
     <div class="input-row">
       <input id="input" placeholder="Ask Sage anything..." autofocus />
       <button id="send">Send</button>
@@ -225,18 +228,24 @@
   <div class="modal-content" id="modal-content"></div>
 </div>
 <script>
-const API_BASE = (new URLSearchParams(location.search).get('api') || location.origin).replace(/\/$/, '');
-const API_KEY = (new URLSearchParams(location.search).get('key') || localStorage.getItem('sage_key') || '');
-
-if (API_KEY) localStorage.setItem('sage_key', API_KEY);
+// Do not accept a model/server key in a URL or persist it in browser storage.
+// This page speaks only to the origin serving it; the server owns its LLM configuration.
+const API_BASE = location.origin;
+let API_KEY = '';
+const SECURE_ORIGIN = location.protocol === 'https:' || (location.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(location.hostname));
+try { localStorage.removeItem('sage_key'); } catch (_) {}
+if (location.search) history.replaceState(null, '', location.pathname + location.hash);
 
 async function api(path, opts = {}) {
+  if (!SECURE_ORIGIN) throw new Error('Use HTTPS or a loopback connection for Sage');
+  if (!API_KEY) throw new Error('Enter the API key and connect first');
+  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) throw new Error('Invalid API route');
   opts.headers = { 'X-Sage-Key': API_KEY, ...(opts.headers || {}) };
   if (opts.body && typeof opts.body !== 'string') {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(opts.body);
   }
-  const r = await fetch(API_BASE + path, opts);
+  const r = await fetch(API_BASE + path, {...opts, redirect: 'error', cache: 'no-store'});
   if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + (await r.text()).slice(0, 300));
   return r.json();
 }
@@ -373,7 +382,7 @@ function selectMailAccount(id) {
 function showMailDetail(el) {
   const sig = el.querySelector('.meta[style*="none"]').textContent;
   showModal(`<h3>${escapeHtml(el.querySelector('.subj').textContent)}</h3>
-    <p style="color:var(--text-dim);font-size:11px">${sig}</p>
+    <p style="color:var(--text-dim);font-size:11px">${escapeHtml(sig)}</p>
     <p style="color:var(--text-dim);font-size:11px">${escapeHtml(el.querySelectorAll('.meta')[0].textContent)}</p>`);
 }
 
@@ -466,19 +475,10 @@ function addTool(content) { return addMsg('assistant tool', content); }
 
 let entityCount = 0, recallCount = 0, retainCount = 0;
 async function refreshMemory() {
-  try {
-    const r = await api('/v1/sage-memory/recall?bank_id=ceaser-core&query=*');
-    if (r.results && r.results.results) {
-      const entities = new Set();
-      r.results.results.forEach(it => (it.entities || []).forEach(e => entities.add(e)));
-      entityCount = entities.size;
-      recallCount = r.results.results.length;
-    }
-    document.getElementById('entity-count').textContent = entityCount;
-    document.getElementById('recall-count').textContent = recallCount;
-  } catch (e) {
-    document.getElementById('entity-count').textContent = '!';
-  }
+  // A health check is not a memory recall or evidence of a database count.
+  document.getElementById('entity-count').textContent = '—';
+  document.getElementById('recall-count').textContent = '—';
+  document.getElementById('retain-count').textContent = '—';
 }
 
 async function healthCheck() {
@@ -499,16 +499,19 @@ async function ask() {
   const send = document.getElementById('send');
   const q = input.value.trim();
   if (!q) return;
+  if (!API_KEY) { addSystem('Enter the API key and connect first.'); return; }
+  const context = document.getElementById('with-context');
+  const includeContext = context.checked;
+  context.checked = false;
   input.value = '';
   send.disabled = true;
   addUser(q);
   const focusEl = document.getElementById('focus-line');
   focusEl.textContent = 'Thinking...';
   try {
-    const r = await routeAsk(q);
+    const r = await routeAsk(q, includeContext);
     addAssistant(r);
-    retainCount++;
-    document.getElementById('retain-count').textContent = retainCount;
+    // A read-only conversation does not retain anything by itself.
     focusEl.textContent = 'Idle';
   } catch (e) {
     addSystem('Error: ' + e.message);
@@ -519,10 +522,10 @@ async function ask() {
   }
 }
 
-async function routeAsk(q) {
+async function routeAsk(q, includeContext) {
   const r = await api('/v1/agent/ask', {
     method: 'POST',
-    body: { question: q, max_steps: 8 }
+    body: { question: q, max_steps: 8, with_context: includeContext }
   });
   if (r.tools_used && r.tools_used.length) {
     addTool('tools: ' + r.tools_used.join(', '));
@@ -535,13 +538,30 @@ document.getElementById('input').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(); }
 });
 
-// First-run
-healthCheck();
-refreshLibrary();
-refreshMail();
+// Connect explicitly; keep credentials in this tab's memory only.
+document.getElementById('connect').onclick = async () => {
+  const field = document.getElementById('sage-key');
+  API_KEY = field.value.trim();
+  field.value = '';
+  if (!API_KEY) { addSystem('Enter a valid Sage API key.'); return; }
+  try {
+    await api('/v1/whoami');
+    addSystem('Connected for this tab. Private context remains opt-in for every question.');
+    healthCheck(); refreshLibrary(); refreshMail(); refreshMemory();
+  } catch (_) {
+    API_KEY = '';
+    addSystem('Unable to connect. Check your Sage API key and deployment.');
+  }
+};
+if (SECURE_ORIGIN) {
+  addSystem('Enter your Sage API key to connect. Credentials are not stored in the browser.');
+} else {
+  document.getElementById('sage-key').disabled = true;
+  document.getElementById('connect').disabled = true;
+  addSystem('Sage requires HTTPS or a loopback connection. No API key can be submitted on this page.');
+}
 refreshMemory();
-setInterval(healthCheck, 30_000);
-setInterval(refreshMemory, 120_000);
+setInterval(() => { if (API_KEY) healthCheck(); }, 30000);
 </script>
 </body>
 </html>

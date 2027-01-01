@@ -1,23 +1,55 @@
-"""Configuration loaded from env vars or .env file."""
+"""Local, explicitly configured Sage endpoints and credentials."""
+import ipaddress
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def validate_endpoint(value: str, label: str) -> str:
+    """Never transmit an authentication key over remote plaintext HTTP."""
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a valid HTTPS or loopback HTTP URL") from exc
+    if not host or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise ValueError(f"{label} must not contain credentials, query parameters or fragments")
+    local = host.lower() == "localhost"
+    try:
+        local = local or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
+        raise ValueError(f"{label} requires HTTPS for remote connections; HTTP is allowed only on loopback")
+    return value.rstrip("/")
+
+
+def identity_dir() -> Path:
+    return Path(os.environ.get("SAGE_IDENTITY_DIR", str(Path.home() / ".sage" / "identity"))).expanduser()
+
+
+def load_local_env() -> None:
+    """Import KEY=VALUE settings from the selected identity folder, never overwrite env."""
+    env_path = identity_dir() / ".env"
+    if env_path.is_file():
+        for line in env_path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                if key.strip().startswith(("SAGE_", "OPENROUTER_")):
+                    os.environ.setdefault(key.strip(), value.strip())
 
 
 class Config:
     def __init__(self) -> None:
-        # Allow either SAGE_API_URL or SAGE_BASE_URL
-        self.base_url: str = os.environ.get(
-            "SAGE_BASE_URL",
-            os.environ.get("SAGE_API_URL", "http://161.97.97.88"),
-        ).rstrip("/")
+        self.base_url: str = validate_endpoint(os.environ.get(
+            "SAGE_BASE_URL", os.environ.get("SAGE_API_URL", "http://127.0.0.1:8000")), "SAGE_BASE_URL")
         self.api_key: str = os.environ.get("SAGE_API_KEY", "")
-        # Local identity dir for SOUL.md, persona, etc.
-        self.identity_dir: Path = Path(
-            os.environ.get("SAGE_IDENTITY_DIR", str(Path.home() / ".sage" / "identity"))
-        )
-        # Trust level: "trusted" (can cache) or "untrusted" (never disk-cache)
+        self.identity_dir: Path = identity_dir()
         self.trust_level: str = os.environ.get("SAGE_TRUST_LEVEL", "trusted")
-        # Default bank for memory
+        if self.trust_level not in ("trusted", "untrusted"):
+            raise ValueError("SAGE_TRUST_LEVEL must be trusted or untrusted")
         self.bank_id: str = os.environ.get("SAGE_BANK_ID", "ceaser-core")
 
     def __repr__(self) -> str:
